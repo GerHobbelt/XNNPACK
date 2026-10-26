@@ -239,19 +239,25 @@ bool maybe_rewrite_input_a_to_uint8(ynn_subgraph& subgraph,
                                 num_k_dims);
 }
 
-// TODO(dsharlet): This should probably be a parameter we learn based on cpuinfo
-// or other source of CPU metadata. This was determined experimentally.
-constexpr index_t cache_size_l1 = 32 * 1024;
-constexpr index_t cache_size_l2 = 128 * 1024;
-
-// When we want arithmetic to be consistent, we need to make all tiling
-// decisions independently of any hardware dependent parameters (cache sizes,
-// kernel tile sizes, etc.).
-constexpr index_t consistent_block_n = 64;
-
 const dot_cost_models& get_dot_cost_models(const slinky::eval_context& ctx) {
   assert(ctx.user_data);
   return *reinterpret_cast<const dot_cost_models*>(ctx.user_data);
+}
+
+// Per-core cache budgets {L1, L2, L3}, in bytes, that `schedule_dot` tiles the
+// loops of each task to fit: 1/2 of L1 for the micro-kernel's reused panel,
+// leaving room for the streamed operand and the accumulators, and 1/4 of L2 and
+// L3, leaving room for the other operand, C, hardware prefetcher streams and
+// set-associativity conflicts. A per-core L3 share that is no larger than L2
+// (e.g. on many-core x86 and ARM servers) can't hold more reused data than L2,
+// so it is not used.
+const std::array<size_t, 3>& get_dot_cache_budgets() {
+  static const std::array<size_t, 3> budgets = []() {
+    const std::array<size_t, 3> sizes = get_cache_sizes();
+    const size_t l3_size = sizes[2] > sizes[1] ? sizes[2] : 0;
+    return std::array<size_t, 3>{sizes[0] / 2, sizes[1] / 4, l3_size / 4};
+  }();
+  return budgets;
 }
 
 // The wrapper for the kernel we use when we actually want to run a dot kernel
@@ -332,25 +338,33 @@ auto make_dot_impl(dot_type type, bool consistent_arithmetic, bool symmetric_b,
 
     init_c.slice(0, slinky::in_bounds{c_min_n});
     init_c.slice(0, slinky::in_bounds{c_min_m});
-    c.slice({0, 1});
+    slice_dims(c, 2);
 
-    const slinky::dim& b_k1i = b.dim(0);
-    const index_t tile_k = b_k1i.extent() * type_element_count(type.b);
+    const slinky::dim& b_k1i = pack_b ? b.dim(0) : dummy_dim;
+    const index_t tile_k =
+        pack_b ? b_k1i.extent() * type_element_count(type.b) : 1;
     assert(is_power_of_two(tile_k));
-    const slinky::dim& b_ni = b.dim(1);
+    const slinky::dim& b_ni = pack_b ? b.dim(1) : dummy_dim;
     const index_t block_n = pack_b ? b_ni.extent() : n;
-    const slinky::dim& b_k1o = b.dim(2);
+
+    const int b_k1_dim = pack_b ? 2 : 1;
+    const int b_n_dim = pack_b ? 3 : 0;
+    const int b_k2_dim = pack_b ? 3 : 1;
+
+    const slinky::dim& b_k1o = b.dim(b_k1_dim);
     assert(b_k1o.extent() == 1 || b_k1o.stride() % tile_k == 0);
-    const slinky::dim& b_no = b.dim(3);
+    const slinky::dim& b_no = b.dim(b_n_dim);
     assert(pack_b ? b_no.extent() == 1 || b_no.stride() % block_n == 0
-                  : b_ni.extent() == 1 || b_ni.stride() == b.elem_size);
-    const index_t b_stride_n = pack_b ? b_no.stride() / block_n : b_ni.stride();
-    const slinky::dim& b_k2 = num_k_dims >= 2 ? b.dim(4) : dummy_dim;
-    const slinky::dim& b_k3 = num_k_dims >= 3 ? b.dim(5) : dummy_dim;
+                  : b_no.extent() == 1 || b_no.stride() == b.elem_size);
+    const index_t b_stride_n = pack_b ? b_no.stride() / block_n : b_no.stride();
+    const slinky::dim& b_k2 =
+        num_k_dims >= 2 ? b.dim(b_k2_dim + 1) : dummy_dim;
+    const slinky::dim& b_k3 =
+        num_k_dims >= 3 ? b.dim(b_k2_dim + 2) : dummy_dim;
 
     assert(b_k1i.min() == 0);
     assert(b_k1i.extent() == 1 || b_k1i.stride() == b.elem_size);
-    assert(b_ni.min() == 0);
+    assert(!pack_b || b_ni.min() == 0);
     assert(b_ni.extent() == 1 || b_ni.stride() == b.elem_size * b_k1i.extent());
     assert(b_k1o.stride() % tile_k == 0);
     assert(!b_k1o.is_folded());
@@ -372,16 +386,14 @@ auto make_dot_impl(dot_type type, bool consistent_arithmetic, bool symmetric_b,
     if (pack_b) {
       // If b is packed, we must slice b at blocks of n.
       assert(c_min_n % block_n == 0);
-      b.slice({0, 1, 2});
+      slice_dims(b, 3);
       b.slice(0, slinky::in_bounds{c_min_n / block_n});
+      slice_dims(b, num_k_dims - 1);
     } else {
       // If b is not packed, we need to just slice it at n.
-      b.slice(0);
-      b.slice(0, slinky::in_bounds{c_min_n});
-      b.slice({0, 1});
-    }
-    for (size_t i = 1; i < num_k_dims; ++i) {
-      b.slice(0);
+      const index_t slice_n = b.dim(0).extent() == 1 ? b.dim(0).min() : c_min_n;
+      b.slice(0, slinky::in_bounds{slice_n});
+      slice_dims(b, num_k_dims);
     }
 
     const int a_k1_dim = transposed_a ? 2 : 0;
@@ -423,9 +435,7 @@ auto make_dot_impl(dot_type type, bool consistent_arithmetic, bool symmetric_b,
     // `for_each_element` below handles the batch dimensions, we handle the loop
     // over m, and the kernel handles the rest (n, k1, k2, k3). We need to slice
     // off these dimensions so we can handle them.
-    for (size_t i = 0; i < a_k1_dim + num_k_dims; ++i) {
-      a.slice(0);
-    }
+    slice_dims(a, a_k1_dim + num_k_dims);
     if (transposed_a) {
       const index_t tile_m = a_mi.extent();
       assert(c_min_m % tile_m == 0);
@@ -469,7 +479,6 @@ auto make_dot_impl(dot_type type, bool consistent_arithmetic, bool symmetric_b,
     assert(kernel.kernel);
     assert(tile_k == kernel.tile_k);
     const index_t block_m = kernel.block_m;
-    const index_t block_k = kernel.block_k;
 
     auto call_kernel = [transposed_a, c_stride_m, kernel = kernel.kernel](
                            index_t m, index_t n, span<const size_t> k,
@@ -485,22 +494,22 @@ auto make_dot_impl(dot_type type, bool consistent_arithmetic, bool symmetric_b,
 
     dot_kernel_state kernel_state = {};
 
-    const size_t cache_sizes[] = {cache_size_l2};
+    const std::array<size_t, 3> cache_budgets = get_dot_cache_budgets();
 
-    // We need up to 3 loops per cache level.
-    dot_loop loops_storage[std::size(cache_sizes) * 3];
+    // `schedule_dot` emits at most 1 k-loop, 1 loop per cache level, and 2
+    // inner microkernel loops.
+    dot_loop loops_storage[std::size(cache_budgets) + 3];
 
     if (k1) {
-      auto loops = schedule_dot(cache_sizes, m, n, k, block_m, block_n, block_k,
+      auto loops = schedule_dot(cache_budgets, m, n, k, block_m, block_n,
                                 a.elem_size, b.elem_size, loops_storage);
 
       slinky::for_each_element(
           [=, &kernel_state](void* c, const void* a, const void* b,
                              const void* init_c) {
-            run_dot(loops, m, n, k, block_m, block_n, block_k, a_stride_m,
-                    a_k_strides, a, b_k_strides, b_stride_n, b, init_c_stride_m,
-                    init_c, c_stride_m, c_stride_n, c, call_kernel,
-                    &kernel_state);
+            run_dot(loops, m, n, k, a_stride_m, a_k_strides, a, b_k_strides,
+                    b_stride_n, b, init_c_stride_m, init_c, c_stride_m,
+                    c_stride_n, c, call_kernel, &kernel_state);
           },
           c, a, b, init_c);
     }
@@ -510,9 +519,8 @@ auto make_dot_impl(dot_type type, bool consistent_arithmetic, bool symmetric_b,
           static_cast<size_t>(k2),
           static_cast<size_t>(k3),
       };
-      auto loops =
-          schedule_dot(cache_sizes, m, n, k_tail, block_m, block_n, block_k,
-                       a.elem_size, b.elem_size, loops_storage);
+      auto loops = schedule_dot(cache_budgets, m, n, k_tail, block_m, block_n,
+                                a.elem_size, b.elem_size, loops_storage);
       // Dot kernels can't handle k1 not aligned to tile_k. We handle that
       // here by making a padded copy of the unaligned elements and calling the
       // kernel again.
@@ -564,10 +572,9 @@ auto make_dot_impl(dot_type type, bool consistent_arithmetic, bool symmetric_b,
             }
             a = offset_bytes(a, a_k_strides[0] * k1);
             b = offset_bytes(b, b_k_strides[0] * k1);
-            run_dot(loops, m, n, k_tail, block_m, block_n, block_k, a_stride_m,
-                    a_k_strides, a, b_k_strides, b_stride_n, b,
-                    tail_init_c_stride_m, init_c, c_stride_m, c_stride_n, c,
-                    call_kernel_tail, &kernel_state);
+            run_dot(loops, m, n, k_tail, a_stride_m, a_k_strides, a,
+                    b_k_strides, b_stride_n, b, tail_init_c_stride_m, init_c,
+                    c_stride_m, c_stride_n, c, call_kernel_tail, &kernel_state);
           },
           c, a, b, init_c);
     }
@@ -598,17 +605,6 @@ auto make_pack_impl(int elem_count) {
            output_ni.stride() == output_ki.stride() * output_ki.extent());
     (void)output_ki;
 
-    input.slice(0, output_no.min() * block_n / elem_count);
-    input.slice(0, output_ko.min() * tile_k);
-    output.slice({0, 1, 2, 3});
-
-    // Depending on the strides of the input, we might use either an interleave
-    // or a transpose kernel to implement this packing.
-    const bool transpose =
-        input_n.extent() > 1 && input_n.stride() != elem_size;
-    const index_t input_stride =
-        transpose ? input_n.stride() : input_k.stride();
-
     // We need the extent of the intersection of the input and output bounds.
     const index_t k =
         std::max<index_t>(0, std::min(output_ko.end() * tile_k, input_k.end()) -
@@ -622,27 +618,59 @@ auto make_pack_impl(int elem_count) {
         0, (std::min(output_no.end() * block_n, input_n.end() * elem_count) -
             output_no.min() * block_n));
 
-    packer p(transpose, elem_size * 8 / elem_count, tile_k, block_n);
+    const index_t stride_k =
+        input_k.extent() == 1 ? elem_size : input_k.stride();
+    const index_t stride_n =
+        input_n.extent() == 1 ? elem_size : input_n.stride();
+    const index_t output_ko_stride = output_ko.stride();
+    const index_t output_no_stride = output_no.stride();
+
+    input.slice(0, output_no.min() * block_n / elem_count);
+    input.slice(0, output_ko.min() * tile_k);
+    slice_dims(output, 4);
+
+    packer p(stride_k, stride_n, elem_size * 8 / elem_count, tile_k, block_n,
+             output_ko_stride);
 
     slinky::for_each_element(
         [=, &p](void* output, const void* input) {
-          p.pack(k, n, input_stride, input, output_ko.stride(),
-                 output_no.stride(), output);
+          p.pack(k, n, input, output_no_stride, output);
         },
         output, input);
     return 0;
   };
 }
 
+// L1 and L2 act as simultaneous upper bounds on the tile working set: L2
+// prevents spilling to L3/DRAM on smaller-L2 CPUs, while a multiple of L1
+// prevents L1 thrashing and preserves enough parallel tiles on large-L2
+// (1-2 MiB) CPUs.
+// Constants:
+//   - L2/4 (x86) or L2/8 (ARM) leaves L2 headroom for the other operand,
+//   accumulator, and set-associativity conflicts;
+//   - L1*4 on x86 (128-192 KiB) feeds wider AVX-512/AMX panels;
+//   - L1*2 on ARM (64-128 KiB) accounts for larger 64 KiB L1s and narrower
+//   NEON/SVE kernels across cores.
+size_t get_dot_l1_l2_budget() {
+  const std::array<size_t, 3> cache_sizes = get_cache_sizes();
+  const size_t l1_cache_size = cache_sizes[0];
+  const size_t l2_cache_size = cache_sizes[1];
+#ifdef YNN_ARCH_ARM
+  return std::min(l1_cache_size * 2, l2_cache_size / 8);
+#else
+  return std::min(l1_cache_size * 4, l2_cache_size / 4);
+#endif
+}
+
+}  // namespace
+
 // Packing means transposing
 // b(n, k, ...) => b(k%tile_k, n%nr, k/tile_k, n/tile_n, ...)
 // where tile_n is a multiple of the kernel's tile_n, but not greater than the
 // kernel's block_n.
-}  // namespace
-
 uint32_t define_pack_b(ynn_subgraph& subgraph, const dot_type& type,
                        const dot_kernel& kernel, size_t num_k_dims,
-                       bool consistent_arithmetic, uint32_t input_b_id) {
+                       uint32_t input_b_id) {
   const ynn_value& b = subgraph.value(input_b_id);
 
   ynn_value& packed_b = subgraph.new_internal_value();
@@ -654,12 +682,10 @@ uint32_t define_pack_b(ynn_subgraph& subgraph, const dot_type& type,
   slinky::expr k2 = num_k_dims >= 2 ? b.extent(2) : 1;
   slinky::expr k3 = num_k_dims >= 3 ? b.extent(3) : 1;
 
-  // When choosing block_n, we have the following concerns:
-  // - We want to make the block bigger than the kernel's `block_n`
-  // - If we want consistent arithmetic: it should be independent of the kernel.
-  const int align_block_n =
-      consistent_arithmetic ? consistent_block_n : kernel.max_block_n;
-
+  // When choosing block_n, we want to make the block at least as large as the
+  // kernel's `max_block_n` (which is a power-of-2 multiple of all compatible
+  // `tile_n`) so any compatible kernel can run without splitting a packed block
+  // and `block_n` evenly divides standard power-of-2 column dimensions.
   slinky::expr block_n;
   if (type_size_bytes(b.type) <= 1) {
     // We don't want the stride of the loads from B to be too big.
@@ -667,13 +693,18 @@ uint32_t define_pack_b(ynn_subgraph& subgraph, const dot_type& type,
     // int8 or smaller. However, this uncovers an issue of uneven split factors
     // in some cases, so as a workaround, we only do this for 8-bit or smaller
     // types.
-    block_n = align_block_n;
+    block_n = kernel.max_block_n;
   } else {
-    // - We want to maximize block_n if the block will fit in cache
-    const int cache_elements = cache_size_l2 * 8 / type_size_bits(b.type);
+    // - We want to maximize block_n if the block will fit in cache.
+    // Set a maximum block size to prevent `block_n` from being too large that
+    // it limits concurrency in the n dimension.
+    constexpr size_t max_dot_block_bytes = 64 * dot_k_step_bytes;
+    const size_t cache_size =
+        std::min(get_dot_l1_l2_budget(), max_dot_block_bytes);
+    const int cache_elements = cache_size * 8 / type_size_bits(b.type);
     slinky::expr cache_blocks_n = slinky::floor_div<slinky::expr>(
-        cache_elements, align_block_n * k1 * k2 * k3);
-    block_n = align_block_n * max(1, cache_blocks_n);
+        cache_elements, kernel.max_block_n * k1 * k2 * k3);
+    block_n = kernel.max_block_n * max(1, cache_blocks_n);
   }
 
   // - We don't want the block to be bigger than n (the number of columns of B).
@@ -808,20 +839,22 @@ auto make_transpose_a_impl(int m_dim) {
 
     // We're transposing columns of the input to rows of the output, but
     // doing tile_k of them at a time.
-    // TODO(b/454131137): Support already transposed inputs here.
-    packer p(/*transpose=*/true, elem_size * 8, tile_k, /*tile_n=*/m);
+    const index_t stride_k =
+        input_k.extent() == 1 ? elem_size : input_k.stride();
+    const index_t stride_m =
+        input_m.extent() == 1 ? elem_size : input_m.stride();
 
-    const index_t input_m_stride = input_m.stride();
     const index_t output_ko_stride = output_ko.stride();
 
     input.slice(0, slinky::in_bounds{k_begin});
     input.slice(m_dim - 1, slinky::in_bounds{m_begin});
     output.slice({0, 1, 2, static_cast<size_t>(m_dim + 2)});
 
+    packer p(stride_k, stride_m, elem_size * 8, tile_k, /*tile_n=*/m,
+             output_ko_stride);
     slinky::for_each_element(
         [=, &p](void* output, const void* input) {
-          p.pack(k, m, input_m_stride, input, output_ko_stride,
-                 /*output_block_stride=*/0, output);
+          p.pack(k, m, input, /*output_block_stride=*/0, output);
         },
         output, input);
     return 0;
@@ -934,8 +967,11 @@ void define_transpose_a(ynn_subgraph& subgraph, ynn_node& node, index_t tile_m,
     // Declare a virtual 1-to-1 mapping with `mo` instead, so producers of the
     // input can be fused with loops derived from it.
     sched->input_scheduler_bounds.resize(1);
-    sched->input_scheduler_bounds[0].resize(m_dim + 1);
-    sched->input_scheduler_bounds[0][m_dim] = slinky::point(mo);
+    sched->input_scheduler_bounds[0].resize(
+        std::min<int>(m_dim + 1, input.buffer->rank()));
+    if (m_dim < input.buffer->rank()) {
+      sched->input_scheduler_bounds[0][m_dim] = slinky::point(mo);
+    }
 
     func.user_data() = sched.get();
     runtime.scheduling_info_storage.push_back(std::move(sched));
@@ -984,10 +1020,57 @@ constexpr index_t max_multiplier_k = radix_k - 1;
 constexpr index_t step_m = 16;
 constexpr index_t step_k = 1024;
 
-std::tuple<index_t, index_t, index_t> choose_split_factors(index_t m, index_t n,
-                                                           index_t k,
-                                                           index_t block_n,
-                                                           size_t a_elem_size) {
+// Trade-offs for splitting k:
+// - Benefit: For very large values of k, splitting the reduction dimension
+//   keeps the active working set of inputs A and B within the L1 cache,
+//   preventing input cache lines from being evicted before they can be reused
+//   across the m and n tile loops.
+// - Cost: Splitting k across multiple serial iterations forces the
+//   intermediate accumulator buffer C (m_tile x n_tile) to be written to
+//   memory and reloaded for each k chunk, adding memory bandwidth and loop
+//   overhead.
+// - Data-type dependence: For narrow data types (e.g. INT8 with 1-byte input
+//   and 4-byte INT32 accumulator, or BF16 with 2-byte input and 4-byte FP32
+//   accumulator), the accumulator is 2-4x larger than the inputs, making
+//   accumulator spilling much more expensive. Moreover, at k = 8192
+//   (threshold for FP32), narrow inputs take only 8-16 KB (already fitting in
+//   L1).
+//
+// Sizing rationale:
+// - We set `k_threshold` so that k-splitting only triggers when a single
+//   input slice along k reaches `proxy_cache_for_k`.
+// - We use half of `proxy_cache_for_k` to set the split size so that both A
+//   and B fit in L1.
+// - A proxy L1 cache size is used to maintain a consistent splitting behavior
+//   across different machines.
+index_t choose_split_k(index_t k, size_t a_elem_size) {
+  assert(a_elem_size > 0);
+  constexpr index_t proxy_cache_for_k = 32 * 1024;
+  const index_t k_threshold = proxy_cache_for_k / a_elem_size;
+  const index_t k_split_size = k_threshold / 2;
+  index_t split_k = k >= k_threshold ? k_split_size : k;
+  split_k = align_up<index_t>(split_k, step_k);
+  return std::min<index_t>(split_k, max_multiplier_k * step_k);
+}
+
+// The estimated duration of a task below which it is not worth running in
+// parallel with other tasks: waking up threads and synchronizing with them
+// costs ~5-20us per parallel loop on x86 and ARM servers.
+constexpr float min_task_seconds = 16e-6f;
+
+// Conservative estimates of the bandwidths (in bytes per second) at which one
+// core streams the operands of a task from L3 or DRAM, and writes its outputs
+// (to cache, which is faster). The kernel cost models are fit to L1-resident
+// benchmarks, and don't account for these, which dominate small tasks: adding
+// them makes the estimated duration of tasks track their measured duration
+// within ~2x on x86 and ARM servers, including AMX kernels, whose cost models
+// alone underestimate it by ~10x.
+constexpr float task_bytes_per_second = 8e9f;
+constexpr float task_output_bytes_per_second = 16e9f;
+
+std::tuple<index_t, index_t, index_t> choose_split_factors(
+    index_t m, index_t n, index_t k, index_t block_n, size_t a_elem_size,
+    size_t b_elem_bits, size_t c_elem_size, float seconds_per_mac) {
   assert(block_n > 0);
 
   // If k gets big, we're going to tile k anyways. It could be faster to
@@ -1013,6 +1096,20 @@ std::tuple<index_t, index_t, index_t> choose_split_factors(index_t m, index_t n,
   // AMD Rome.
   const index_t aspect_ratio = 4;
 
+  // Make the tile bigger, doubling the dimension that keeps it closest to
+  // `aspect_ratio`. Returns false if the tile already covers the whole dot.
+  auto grow = [&](index_t& split_m, index_t& split_n) {
+    if ((aspect_ratio * split_n <= split_m || split_m >= m) && split_n < n) {
+      split_n *= 2;
+    } else if ((split_m <= aspect_ratio * split_n || split_n >= n) &&
+               split_m < m) {
+      split_m *= 2;
+    } else {
+      return false;
+    }
+    return true;
+  };
+
   index_t split_n = std::min<index_t>(n, block_n);
   index_t split_m = std::min<index_t>(m, step_m);
   while (true) {
@@ -1025,42 +1122,61 @@ std::tuple<index_t, index_t, index_t> choose_split_factors(index_t m, index_t n,
       }
     }
     // We want to make the tile bigger, figure out which dimension to grow.
-    if ((aspect_ratio * split_n <= split_m || split_m >= m) && split_n < n) {
-      split_n *= 2;
-    } else if ((split_m <= aspect_ratio * split_n || split_n >= n) &&
-               split_m < m) {
-      split_m *= 2;
-    } else {
-      break;
-    }
+    if (!grow(split_m, split_n)) break;
   }
 
-  // Trade-offs for splitting k:
-  // - Benefit: For very large values of k, splitting the reduction dimension
-  //   keeps the active working set of inputs A and B within the L1 cache,
-  //   preventing input cache lines from being evicted before they can be reused
-  //   across the m and n tile loops.
-  // - Cost: Splitting k across multiple serial iterations forces the
-  //   intermediate accumulator buffer C (m_tile x n_tile) to be written to
-  //   memory and reloaded for each k chunk, adding memory bandwidth and loop
-  //   overhead.
-  // - Data-type dependence: For narrow data types (e.g. INT8 with 1-byte input
-  //   and 4-byte INT32 accumulator, or BF16 with 2-byte input and 4-byte FP32
-  //   accumulator), the accumulator is 2-4x larger than the inputs, making
-  //   accumulator spilling much more expensive. Moreover, at k = 8192
-  //   (threshold for FP32), narrow inputs take only 8-16 KB (already fitting in
-  //   L1).
-  //
-  // Sizing rationale:
-  // - We set `k_threshold` so that k-splitting only triggers when a single
-  //   input slice along k reaches `cache_size_l1`.
-  // - We use half of `cache_size_l1` to set the split size so that both A and B
-  //   fit in L1.
-  assert(a_elem_size > 0);
-  const index_t k_threshold = cache_size_l1 / a_elem_size;
-  const index_t k_split_size = k_threshold / 2;
-  index_t split_k = k >= k_threshold ? k_split_size : k;
-  split_k = align_up<index_t>(split_k, step_k);
+  index_t split_k = choose_split_k(k, a_elem_size);
+
+  // Make the tasks bigger if they are too small to be worth running in
+  // parallel.
+  const float task_k = std::min(k, split_k);
+  const float operand_seconds = (m * a_elem_size + n * b_elem_bits / 8.0f) *
+                                task_k / task_bytes_per_second;
+  const float dot_seconds =
+      static_cast<float>(m) * n * task_k * seconds_per_mac + operand_seconds;
+  while (true) {
+    index_t next_m = split_m;
+    index_t next_n = split_n;
+    if (!grow(next_m, next_n)) break;
+    const index_t tasks =
+        ceil_div(m, std::min(m, split_m)) * ceil_div(n, std::min(n, split_n));
+    const float area =
+        static_cast<float>(std::min(m, split_m)) * std::min(n, split_n);
+    // The estimated duration of a task: its arithmetic (according to the cost
+    // model of the kernel), plus streaming its share of the operands.
+    const float task_duration_s =
+        area * task_k * seconds_per_mac + operand_seconds / tasks;
+    const bool output_bound =
+        area * c_elem_size / task_output_bytes_per_second > task_duration_s;
+
+    // Stop growing if tasks are large enough or further merging hurts
+    // performance:
+    // - Duration: The task duration already reaches `min_task_seconds`.
+    // - Full-height tasks (`split_m >= m`): Merging along n reuses no more of
+    //   B and reduces streaming threads; stop if the entire dot takes >= 4
+    //   minimum tasks.
+    // - Output-bound tasks: If writing outputs takes longer than compute,
+    //   merging rows (`next_m > split_m`) reduces threads writing outputs.
+    const bool large_enough =
+        task_duration_s >= min_task_seconds ||
+        (split_m >= m && dot_seconds >= 4 * min_task_seconds) ||
+        (output_bound && next_m > split_m);
+    if (large_enough) break;
+    split_m = next_m;
+    split_n = next_n;
+  }
+
+  // Balance the tasks: use the smallest splits (multiples of the steps) that
+  // give the same number of tasks, so the last task in each dimension is not
+  // much smaller than the others (e.g. split 133 rows as 80 + 53 rather than
+  // 128 + 5). Note `block_n` is not necessarily a power of 2.
+  auto balance = [](index_t extent, index_t split, index_t step) {
+    if (extent <= split) return split;
+    const index_t splits = ceil_div(extent, split);
+    return std::min(split, ceil_div(ceil_div(extent, splits), step) * step);
+  };
+  split_m = balance(m, split_m, step_m);
+  split_n = balance(n, split_n, block_n);
 
   // Ensure the split factors do not exceed the maximum representable numbers
   // in the 32-bit packing scheme (11 bits for n, 11 bits for m, 9 bits for k).
@@ -1072,7 +1188,8 @@ std::tuple<index_t, index_t, index_t> choose_split_factors(index_t m, index_t n,
 
 std::tuple<slinky::expr, slinky::expr, slinky::expr> choose_split_factors(
     ynn_runtime& runtime, slinky::expr m, slinky::expr n, slinky::expr k,
-    slinky::expr block_n, size_t a_elem_size) {
+    slinky::expr block_n, size_t a_elem_size, size_t b_elem_bits,
+    size_t c_elem_size, float seconds_per_mac) {
   auto impl = [=](const slinky::call* op,
                   slinky::eval_context& ctx) -> index_t {
     index_t m = evaluate(op->args[0], ctx);
@@ -1080,7 +1197,8 @@ std::tuple<slinky::expr, slinky::expr, slinky::expr> choose_split_factors(
     index_t k = evaluate(op->args[2], ctx);
     index_t block_n = evaluate(op->args[3], ctx);
     auto [split_n, split_m, split_k] =
-        choose_split_factors(m, n, k, block_n, a_elem_size);
+        choose_split_factors(m, n, k, block_n, a_elem_size, b_elem_bits,
+                             c_elem_size, seconds_per_mac);
     index_t mult_n = std::max<index_t>(1, split_n / block_n);
     index_t mult_m = std::max<index_t>(1, split_m / step_m);
     index_t mult_k = std::max<index_t>(1, split_k / step_k);
@@ -1131,33 +1249,40 @@ void learn_shape_from_b(dot_shape& shape, size_t num_k_dims,
                  : 1;
 }
 
-ynn_status always_alias_transpose(ynn_subgraph& subgraph, uint32_t& id) {
+ynn_status always_alias_transpose(ynn_subgraph& subgraph, uint32_t& id,
+                                  int dim0, int dim1) {
   const ynn_value& value = subgraph.value(id);
   if (type_element_count(value.type) != 1) {
     // We can't alias a transpose of sub-byte types.
     return ynn_status_unsupported_parameter;
   }
-  const ynn_node* b_producer = subgraph.get_producer(id);
-  if (b_producer && std::get_if<ynn_node::static_transpose>(&b_producer->op)) {
+  const ynn_node* producer = subgraph.get_producer(id);
+  if (producer && std::get_if<ynn_node::static_transpose>(&producer->op)) {
     // The producer of this pack is a transpose. If it is transposing the rows
-    // and columns of B, we can handle it with packing.
+    // and columns of the matrix (dim0 and dim1), we can handle it with packing.
     const ynn_node::static_transpose& op =
-        std::get<ynn_node::static_transpose>(b_producer->op);
-    if (!op.alias && (op.permutation[0] == 0 || op.permutation[1] == 0)) {
-      // We can handle B with a transpose of n and k1 by fusing the transpose
-      // with packing, which avoids realizing the transpose into memory, which
-      // is a significant optimization. To implement this, we need to make a
-      // clone of the transpose op that allows aliasing, and use that instead.
-      // We don't rewrite the existing transpose op in the (unlikely) event that
-      // it is used elsewhere. The existing transpose op will likely be
-      // invalidated as a dead operation.
-      id = YNN_INVALID_VALUE_ID;
-      ynn_node node;
-      define_static_transpose(subgraph, node, op.permutation,
-                              b_producer->inputs[0], &id,
-                              /*alias=*/true);
-      subgraph.add_node(std::move(node));
-      return ynn_status_success;
+        std::get<ynn_node::static_transpose>(producer->op);
+    if (!op.alias && dim0 != dim1 && dim0 >= 0 && dim1 >= 0 &&
+        static_cast<size_t>(dim0) < op.permutation.size() &&
+        static_cast<size_t>(dim1) < op.permutation.size()) {
+      const int p0 = op.permutation[dim0];
+      const int p1 = op.permutation[dim1];
+      if ((p0 == dim0 && p1 == dim1) || (p0 == dim1 && p1 == dim0)) {
+        // We can handle a transpose of dim0 and dim1 by fusing the transpose
+        // with packing, which avoids realizing the transpose into memory, which
+        // is a significant optimization. To implement this, we need to make a
+        // clone of the transpose op that allows aliasing, and use that instead.
+        // We don't rewrite the existing transpose op in the (unlikely) event
+        // that it is used elsewhere. The existing transpose op will likely be
+        // invalidated as a dead operation.
+        id = YNN_INVALID_VALUE_ID;
+        ynn_node node;
+        define_static_transpose(subgraph, node, op.permutation,
+                                producer->inputs[0], &id,
+                                /*alias=*/true);
+        subgraph.add_node(std::move(node));
+        return ynn_status_success;
+      }
     }
   }
   return ynn_status_unsupported_parameter;
@@ -1275,7 +1400,7 @@ ynn_status define_dot(ynn_subgraph& subgraph, size_t num_k_dims,
   assert(subgraph.is_valid_value(input_b_id));
   assert(output_id);
   const bool b_transposed =
-      always_alias_transpose(subgraph, input_b_id) == ynn_status_success;
+      always_alias_transpose(subgraph, input_b_id, 0, 1) == ynn_status_success;
 
   const ynn_value& a = subgraph.value(input_a_id);
   const ynn_value& b = subgraph.value(input_b_id);
@@ -1355,16 +1480,9 @@ ynn_status define_dot(ynn_subgraph& subgraph, size_t num_k_dims,
   // Insert a packing node (if necessary).
   const bool pack_b =
       should_pack_b(subgraph, num_k_dims, a, b, kernel, unpacked_kernel);
-  uint32_t packed_b_id = YNN_INVALID_VALUE_ID;
-  if (!pack_b) {
-    // We don't want or need to pack B, but we still need to reshape it as if it
-    // were packed.
-    ynn_node node;
-    define_static_expand_dims(subgraph, node, input_b_id, &packed_b_id, 0b1001);
-    subgraph.add_node(std::move(node));
-  } else {
-    packed_b_id = define_pack_b(subgraph, type, kernel, num_k_dims,
-                                consistent_arithmetic, input_b_id);
+  uint32_t packed_b_id = input_b_id;
+  if (pack_b) {
+    packed_b_id = define_pack_b(subgraph, type, kernel, num_k_dims, input_b_id);
   }
 
   ynn_node node;
@@ -1429,6 +1547,7 @@ ynn_status define_dot(ynn_subgraph& subgraph, size_t num_k_dims,
     // The kernel we want to use has a transposed a.
     // By definition, `m_dim` is the first dimension after the k dims.
     const int m_dim = num_k_dims;
+    always_alias_transpose(subgraph, input_a_id, 0, m_dim);
     node.inputs[0] = define_transpose_a(subgraph, kernel.tile_m, kernel.tile_k,
                                         m_dim, input_a_id);
   }
@@ -1437,17 +1556,22 @@ ynn_status define_dot(ynn_subgraph& subgraph, size_t num_k_dims,
   // that we read at least a cache line at a time.
   const int b_elem_size = type_size_bytes(b.type);
   const int block_n_unpacked =
-      consistent_arithmetic ? consistent_block_n
-                            : std::max<int>(YNN_CACHE_LINE_SIZE / b_elem_size,
-                                            unpacked_kernel.block_n);
+      std::max<int>(YNN_CACHE_LINE_SIZE / b_elem_size, unpacked_kernel.block_n);
+  // Estimate the throughput of the kernel we expect to run from its cost model
+  // (for the shape it was selected for), to decide how small tasks can be.
+  const dot_kernel& expected_kernel = pack_b ? kernel : unpacked_kernel;
+  const float seconds_per_mac =
+      expected_kernel.cost /
+      (static_cast<float>(std::max<size_t>(1, shape.m)) *
+       std::max<size_t>(1, shape.n) * std::max<size_t>(1, shape.k1));
   node.create = [consistent_arithmetic, symmetric_b, pack_b, transpose_a,
-                 block_n_unpacked, tile_k = kernel.tile_k,
-                 tile_m = kernel.tile_m](
-                    const ynn_node& node, ynn_runtime& runtime) {
+                 block_n_unpacked, seconds_per_mac, tile_k = kernel.tile_k,
+                 tile_m = kernel.tile_m](const ynn_node& node,
+                                         ynn_runtime& runtime) {
     const ynn_node::dot& op = std::get<ynn_node::dot>(node.op);
     const size_t num_k_dims = op.num_k_dims;
     ynn_runtime_value& input_a = runtime.value(node.inputs[0]);
-    ynn_runtime_value& packed_b = runtime.value(node.inputs[1]);
+    ynn_runtime_value& input_b = runtime.value(node.inputs[1]);
     ynn_runtime_value input_c;
     if (node.inputs[2] != YNN_INVALID_VALUE_ID) {
       input_c = runtime.value(node.inputs[2]);
@@ -1460,9 +1584,9 @@ ynn_status define_dot(ynn_subgraph& subgraph, size_t num_k_dims,
       require_contiguous(*input_a.buffer, 1);
     }
     if (pack_b) {
-      require_contiguous(*packed_b.buffer, 3);
+      require_contiguous(*input_b.buffer, 3);
     } else {
-      require_contiguous(*packed_b.buffer, 1);
+      require_contiguous(*input_b.buffer, 1);
     }
     output.make_buffer(runtime);
 
@@ -1528,22 +1652,25 @@ ynn_status define_dot(ynn_subgraph& subgraph, size_t num_k_dims,
       }
     }
 
-    // B: We need all of the k dims, j is elementwise. j has been split into
-    // two dimensions.
-    const int num_b_k_dims = num_k_dims + 2;
-    slinky::box_expr b_bounds(num_b_k_dims + 1);
-    b_bounds[0] = all_bounds(packed_b.physical_extent(0));  // ki
-    b_bounds[1] = all_bounds(packed_b.physical_extent(1));  // ni
+    const int b_k1_dim = pack_b ? 2 : 1;
+    const int b_n_dim = pack_b ? 3 : 0;
+    const int b_k2_dim = pack_b ? 3 : 1;
+
+    // B: We need all of the k dims, j is elementwise.
+    slinky::box_expr b_bounds(num_k_dims + b_k2_dim);
     if (pack_b) {
-      b_bounds[2] = slinky::point(slinky::simplify(reduction_dims[0] / tile_k));
-    } else {
-      b_bounds[2] = slinky::point(reduction_dims[0]);
+      b_bounds[0] = all_bounds(input_b.physical_extent(0));  // ki
+      b_bounds[1] = all_bounds(input_b.physical_extent(1));  // ni
     }
     // When we split a packed dimension, the inner part of the split remains
     // packed, but the outer part is not.
-    b_bounds[3] = slinky::point(j) / packed_b.physical_extent(1);
-    for (size_t i = 4; i < num_b_k_dims + 1; ++i) {
-      b_bounds[i] = slinky::point(reduction_dims[i - 3]);
+    const index_t b_tile_k = pack_b ? tile_k : 1;
+    b_bounds[b_k1_dim] =
+        slinky::point(slinky::simplify(reduction_dims[0] / b_tile_k));
+    b_bounds[b_n_dim] =
+        slinky::point(j) / (pack_b ? input_b.physical_extent(1) : 1);
+    for (size_t d = 1; d < num_k_dims; ++d) {
+      b_bounds[b_k2_dim + d] = slinky::point(reduction_dims[d]);
     }
 
     // C: Elementwise
@@ -1565,9 +1692,12 @@ ynn_status define_dot(ynn_subgraph& subgraph, size_t num_k_dims,
               output_dims[i], input_a.extents[i + num_a_k_dims - 1]));
         }
       }
-      if (i >= 2 && i + 2 + num_k_dims - 1 < packed_b.rank()) {
-        b_bounds.push_back(elementwise_bounds(
-            output_dims[i], packed_b.extents[i + 2 + num_k_dims - 1]));
+      if (i >= 2) {
+        const size_t b_batch_dim = b_k2_dim + num_k_dims + (i - 2);
+        if (b_batch_dim < input_b.rank()) {
+          b_bounds.push_back(
+              elementwise_bounds(output_dims[i], input_b.extents[b_batch_dim]));
+        }
       }
       if (i < input_c.rank()) {
         c_bounds.push_back(
@@ -1578,9 +1708,12 @@ ynn_status define_dot(ynn_subgraph& subgraph, size_t num_k_dims,
     while (a_bounds.size() < input_a.rank()) {
       a_bounds.push_back(slinky::point(0));
     }
+    while (b_bounds.size() < input_b.rank()) {
+      b_bounds.push_back(slinky::point(0));
+    }
 
     assert(a_bounds.size() == input_a.rank());
-    assert(b_bounds.size() == packed_b.rank());
+    assert(b_bounds.size() == input_b.rank());
     assert(c_bounds.size() == input_c.rank());
 
     slinky::call_stmt::attributes attrs;
@@ -1590,36 +1723,41 @@ ynn_status define_dot(ynn_subgraph& subgraph, size_t num_k_dims,
     if (allow_in_place(input_c.id, output.id, *runtime.subgraph)) {
       attrs.allow_in_place = (1 << 2);
     }
-    dot_type dot_type = {input_a.type, packed_b.type, output.type};
+    dot_type dot_type = {input_a.type, input_b.type, output.type};
     const int thread_count =
         runtime.threadpool() ? runtime.threadpool()->thread_count() + 1 : 1;
     auto func = slinky::func(
         make_dot_impl(dot_type, consistent_arithmetic, symmetric_b, transpose_a,
                       pack_b, num_k_dims, thread_count),
         {{input_a.buffer, std::move(a_bounds)},
-         {packed_b.buffer, std::move(b_bounds)},
+         {input_b.buffer, std::move(b_bounds)},
          {input_c.buffer, std::move(c_bounds)}},
         {{output.buffer, output_dims},
          {reduction_buffer, std::move(reduction_dims)}},
         {}, std::move(attrs));
 
-    slinky::expr block_n = pack_b ? packed_b.extent(1) : block_n_unpacked;
+    slinky::expr block_n = pack_b ? input_b.extent(1) : block_n_unpacked;
     slinky::expr n = output.extent(0);
     slinky::expr m = output.extent(1);
 
     // Compute k from b because it is more likely to be constant.
-    slinky::expr k = packed_b.extent(0) * packed_b.extent(2);
+    slinky::expr k = input_b.extent(b_k1_dim);
+    if (pack_b) {
+      k *= input_b.extent(0);
+    }
     for (size_t d = 1; d < num_k_dims; ++d) {
-      k *= packed_b.extent(3 + d);
+      k *= input_b.extent(b_k2_dim + d);
     }
 
     auto [split_n, split_m, split_k] = choose_split_factors(
-        runtime, m, n, k, block_n, type_size_bytes(input_a.type));
+        runtime, m, n, k, block_n, type_size_bytes(input_a.type),
+        type_size_bits(input_b.type), type_size_bytes(output.type),
+        seconds_per_mac);
 
     const int rank = output.rank();
     const bool is_split_k = slinky::prove_true(split_k < k);
     std::vector<int> loop_order;
-    const bool pack_b_outer = rank >= 2 && pack_b && !packed_b.is_static();
+    const bool pack_b_outer = rank >= 2 && !input_b.is_static();
     if (is_split_k) {
       if (pack_b_outer) {
         loop_order.push_back(num_k_dims + 1);  // m (innermost)

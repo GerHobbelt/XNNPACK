@@ -580,24 +580,24 @@ static void init_f32_dwconv_config(void) {
     const struct xnn_hardware_config* hardware_config = xnn_init_hardware_config();
     assert(hardware_config != NULL);
     if (hardware_config->arch_flags & xnn_arch_hvx) {
-      f32_dwconv_config[0].minmax = XNN_INIT_DWCONV_UKERNEL(xnn_f32_dwconv_minmax_ukernel_3p32c__hvx);
+      f32_dwconv_config[0].minmax = XNN_INIT_DWCONV_UKERNEL(xnn_f32_dwconv_minmax_ukernel_3p64c__hvx_acc2);
       f32_dwconv_config[0].init.f32 = xnn_init_f32_minmax_scalar_params;
-      f32_dwconv_config[0].channel_tile = 32;
+      f32_dwconv_config[0].channel_tile = 64;
       f32_dwconv_config[0].primary_tile = 3;
 
-      f32_dwconv_config[1].minmax = XNN_INIT_DWCONV_UKERNEL(xnn_f32_dwconv_minmax_ukernel_4p32c__hvx);
+      f32_dwconv_config[1].minmax = XNN_INIT_DWCONV_UKERNEL(xnn_f32_dwconv_minmax_ukernel_4p64c__hvx_acc2);
       f32_dwconv_config[1].init.f32 = xnn_init_f32_minmax_scalar_params;
-      f32_dwconv_config[1].channel_tile = 32;
+      f32_dwconv_config[1].channel_tile = 64;
       f32_dwconv_config[1].primary_tile = 4;
 
-      f32_dwconv_config[2].minmax = XNN_INIT_DWCONV_UKERNEL(xnn_f32_dwconv_minmax_ukernel_9p32c__hvx);
+      f32_dwconv_config[2].minmax = XNN_INIT_DWCONV_UKERNEL(xnn_f32_dwconv_minmax_ukernel_9p64c__hvx_acc2);
       f32_dwconv_config[2].init.f32 = xnn_init_f32_minmax_scalar_params;
-      f32_dwconv_config[2].channel_tile = 32;
+      f32_dwconv_config[2].channel_tile = 64;
       f32_dwconv_config[2].primary_tile = 9;
 
-      f32_dwconv_config[3].minmax = XNN_INIT_DWCONV_UKERNEL(xnn_f32_dwconv_minmax_ukernel_25p32c__hvx);
+      f32_dwconv_config[3].minmax = XNN_INIT_DWCONV_UKERNEL(xnn_f32_dwconv_minmax_ukernel_25p64c__hvx_acc2);
       f32_dwconv_config[3].init.f32 = xnn_init_f32_minmax_scalar_params;
-      f32_dwconv_config[3].channel_tile = 32;
+      f32_dwconv_config[3].channel_tile = 64;
       f32_dwconv_config[3].primary_tile = 25;
     }
   #else
@@ -788,6 +788,23 @@ static void init_qs8_qc8w_dwconv_config(void) {
       qs8_qc8w_dwconv_config[2].init.qs8_qc8w = xnn_init_qs8_qc8w_conv_minmax_fp32_scalar_params;
       qs8_qc8w_dwconv_config[2].channel_tile = 8 * hardware_config->vlenb / sizeof(int32_t);
       qs8_qc8w_dwconv_config[2].primary_tile = 25;
+  #elif XNN_ARCH_HEXAGON && XNN_ENABLE_HVX
+    const struct xnn_hardware_config* hardware_config = xnn_init_hardware_config();
+    assert(hardware_config != NULL);
+    if (hardware_config->arch_flags & xnn_arch_hvx) {
+      qs8_qc8w_dwconv_config[0].minmax = XNN_INIT_DWCONV_UKERNEL(xnn_qs8_qc8w_dwconv_minmax_fp32_ukernel_3p32c__hvx);
+      qs8_qc8w_dwconv_config[0].init.qs8_qc8w = xnn_init_qs8_qc8w_conv_minmax_fp32_scalar_params;
+      qs8_qc8w_dwconv_config[0].channel_tile = 32;
+      qs8_qc8w_dwconv_config[0].primary_tile = 3;
+      qs8_qc8w_dwconv_config[1].minmax = XNN_INIT_DWCONV_UKERNEL(xnn_qs8_qc8w_dwconv_minmax_fp32_ukernel_9p32c__hvx);
+      qs8_qc8w_dwconv_config[1].init.qs8_qc8w = xnn_init_qs8_qc8w_conv_minmax_fp32_scalar_params;
+      qs8_qc8w_dwconv_config[1].channel_tile = 32;
+      qs8_qc8w_dwconv_config[1].primary_tile = 9;
+      qs8_qc8w_dwconv_config[2].minmax = XNN_INIT_DWCONV_UKERNEL(xnn_qs8_qc8w_dwconv_minmax_fp32_ukernel_25p32c__hvx);
+      qs8_qc8w_dwconv_config[2].init.qs8_qc8w = xnn_init_qs8_qc8w_conv_minmax_fp32_scalar_params;
+      qs8_qc8w_dwconv_config[2].channel_tile = 32;
+      qs8_qc8w_dwconv_config[2].primary_tile = 25;
+    }
   #else
     qs8_qc8w_dwconv_config[0].minmax = XNN_INIT_DWCONV_UKERNEL(xnn_qs8_qc8w_dwconv_minmax_fp32_ukernel_3p2c__scalar_lrintf);
     qs8_qc8w_dwconv_config[0].init.qs8_qc8w = xnn_init_qs8_qc8w_conv_minmax_fp32_scalar_params;

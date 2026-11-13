@@ -211,6 +211,8 @@ SET(MICROKERNEL_GEMM_UNIT_TESTS
     pf16-gemm-minmax
     pf16-f16-igemm-minmax
     pf32-gemm-minmax
+    pf32-qc4w-gemm-minmax
+    pf32-qc8w-gemm-minmax
     pqs8-qc4w-gemm-minmax
     pqs8-qc8w-gemm-minmax
     qd8-bf16-qb4w-gemm-minmax
@@ -274,6 +276,25 @@ FOREACH(TEST ${MICROKERNEL_PACKQ_UNIT_TESTS})
 ENDFOREACH()
 
 SET(MICROKERNEL_VBINARY_UNIT_TESTS
+    bf16-vadd
+    bf16-vaddc
+    bf16-vdiv
+    bf16-vdivc
+    bf16-vmax
+    bf16-vmaxc
+    bf16-vmin
+    bf16-vminc
+    bf16-vmul
+    bf16-vmulc
+    bf16-vprelu
+    bf16-vpreluc
+    bf16-vrdivc
+    bf16-vrpreluc
+    bf16-vrsubc
+    bf16-vsqrdiff
+    bf16-vsqrdiffc
+    bf16-vsub
+    bf16-vsubc
     f16-vadd
     f16-vaddc
     f16-vdiv

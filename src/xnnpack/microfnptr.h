@@ -216,6 +216,28 @@ typedef void (*xnn_pf32_gemm_minmax_ukernel_fn)(
     size_t cn_stride,  //
     const struct xnn_f32_minmax_params* params);
 
+typedef void (*xnn_pf32_qc8w_gemm_minmax_ukernel_fn)(
+    size_t mr,         //
+    size_t nc,         //
+    size_t kc,         //
+    const void* a,     //
+    const void* w,     //
+    float* c,          //
+    size_t cm_stride,  //
+    size_t cn_stride,  //
+    const struct xnn_f32_minmax_params* params);
+
+typedef void (*xnn_pf32_qc4w_gemm_minmax_ukernel_fn)(
+    size_t mr,         //
+    size_t nc,         //
+    size_t kc,         //
+    const void* a,     //
+    const void* w,     //
+    float* c,          //
+    size_t cm_stride,  //
+    size_t cn_stride,  //
+    const struct xnn_f32_qc4w_minmax_params* params);
+
 typedef void (*xnn_pf16_gemm_minmax_ukernel_fn)(
     size_t mr,         //
     size_t nc,         //
@@ -977,6 +999,10 @@ typedef void (*xnn_u8_lut32norm_ukernel_fn)(size_t n, const uint8_t* x,
 typedef void (*xnn_vbinary_ukernel_fn)(size_t batch, const void* input_x,
                                        const void* input_y, void* output,
                                        const void* params);
+
+typedef void (*xnn_bf16_vbinary_ukernel_fn)(
+    size_t batch, const xnn_bfloat16* input_x, const xnn_bfloat16* input_y,
+    xnn_bfloat16* output, const struct xnn_bf16_default_params* params);
 
 typedef void (*xnn_f16_vbinary_ukernel_fn)(
     size_t batch, const xnn_float16* input_x, const xnn_float16* input_y,

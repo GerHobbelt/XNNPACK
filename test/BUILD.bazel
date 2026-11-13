@@ -194,6 +194,25 @@ xnnpack_cxx_library(
     ],
     deps = MICROKERNEL_TEST_DEPS + [":vbinary_microkernel_tester"],
 ) for kernel in [
+    "bf16_vadd",
+    "bf16_vaddc",
+    "bf16_vdiv",
+    "bf16_vdivc",
+    "bf16_vmax",
+    "bf16_vmaxc",
+    "bf16_vmin",
+    "bf16_vminc",
+    "bf16_vmul",
+    "bf16_vmulc",
+    "bf16_vprelu",
+    "bf16_vpreluc",
+    "bf16_vrdivc",
+    "bf16_vrpreluc",
+    "bf16_vrsubc",
+    "bf16_vsqrdiff",
+    "bf16_vsqrdiffc",
+    "bf16_vsub",
+    "bf16_vsubc",
     "f16_vadd",
     "f16_vaddc",
     "f16_vdiv",
@@ -531,6 +550,26 @@ xnnpack_unit_test(
     name = "pf32_gemm_minmax_test",
     srcs = [
         "pf32-gemm-minmax.cc",
+    ],
+    deps = MICROKERNEL_TEST_DEPS + [
+        ":gemm_microkernel_tester",
+    ],
+)
+
+xnnpack_unit_test(
+    name = "pf32_qc4w_gemm_minmax_test",
+    srcs = [
+        "pf32-qc4w-gemm-minmax.cc",
+    ],
+    deps = MICROKERNEL_TEST_DEPS + [
+        ":gemm_microkernel_tester",
+    ],
+)
+
+xnnpack_unit_test(
+    name = "pf32_qc8w_gemm_minmax_test",
+    srcs = [
+        "pf32-qc8w-gemm-minmax.cc",
     ],
     deps = MICROKERNEL_TEST_DEPS + [
         ":gemm_microkernel_tester",

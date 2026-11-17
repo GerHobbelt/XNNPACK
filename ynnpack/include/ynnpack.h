@@ -286,7 +286,9 @@ enum ynn_status ynn_define_dequantize(ynn_subgraph_t subgraph,
 // where index 0 is the min and index 1 is the max (this requirement is
 // satisfied by producing `min_max_id` by `ynn_define_reduce` with the
 // `ynn_reduce_min_max` operator). `zero_point_id` and `scale_id` will have the
-// same dimensions as `min_max_id` except for this leading dimension.
+// same dimensions as `min_max_id` except for this leading dimension. If
+// `zero_point_id` is NULL, symmetric quantization with a zero point of 0 is
+// used (requires `type == ynn_type_int8`).
 enum ynn_status ynn_define_dynamic_quantization(
     ynn_subgraph_t subgraph, uint32_t min_max_id, enum ynn_type type,
     uint32_t* zero_point_id, uint32_t* scale_id, uint32_t flags);
@@ -713,6 +715,27 @@ enum ynn_status ynn_reshape_runtime(ynn_runtime_t runtime);
 
 enum ynn_status ynn_set_external_value_data(ynn_runtime_t runtime,
                                             uint32_t external_id, void* data);
+
+// Set the data and strides of an external value.
+//
+// `strides` is an array of `rank` elements, where `strides[d]` is the distance
+// in bytes between elements adjacent in dimension `d`. If `strides` is NULL,
+// the strides are unchanged. The strides of dimensions with extent 1 are
+// ignored.
+//
+// `ynn_set_external_value_shape` resets the strides of the value to those of
+// a dense array, and `ynn_reshape_runtime` does the same for external outputs.
+enum ynn_status ynn_set_external_value_data_v2(ynn_runtime_t runtime,
+                                               uint32_t external_id, void* data,
+                                               size_t rank,
+                                               const size_t* strides);
+
+// Get the strides of an external value. `rank` must point to the number of
+// elements available in `strides`, and will be updated to the rank of the
+// value. The stride of a dimension with extent 1 may be reported as 0.
+enum ynn_status ynn_get_external_value_strides(ynn_runtime_t runtime,
+                                               uint32_t external_id,
+                                               size_t* rank, size_t* strides);
 
 enum ynn_status ynn_invoke_runtime(ynn_runtime_t runtime);
 

@@ -780,24 +780,21 @@ uint32_t define_pack_b(ynn_subgraph& subgraph, const dot_type& type,
     auto sched =
         runtime.make_schedule(dims, output.physical_extents(),
                               output.buffer->elem_size(), given_splits);
-    sched->loop_splits[0].step_is_required = true;
-    sched->loop_splits[1].step_is_required = true;
+    sched.loop_splits[0].step_is_required = true;
+    sched.loop_splits[1].step_is_required = true;
 
     // The real bounds of the input's n dimension are blocks of size block_n
     // indexed by `no`, which breaks the scheduler's source region inference.
     // Declare a virtual 1-to-1 mapping with `no` instead, so producers of the
     // input can be fused with loops derived from it.
     if (op.transpose) {
-      sched->input_scheduler_bounds = {
+      sched.input_scheduler_bounds = {
           {slinky::interval_expr{}, slinky::point(no)}};
     } else {
-      sched->input_scheduler_bounds = {{slinky::point(no)}};
+      sched.input_scheduler_bounds = {{slinky::point(no)}};
     }
 
-    func.user_data() = sched.get();
-    runtime.scheduling_info_storage.push_back(std::move(sched));
-
-    runtime.funcs.push_back(std::move(func));
+    runtime.funcs.push_back({std::move(func), std::move(sched)});
     return ynn_status_success;
   };
   subgraph.add_node(std::move(node));
@@ -970,17 +967,14 @@ void define_transpose_a(ynn_subgraph& subgraph, ynn_node& node, index_t tile_m,
     // indexed by `mo`, which breaks the scheduler's source region inference.
     // Declare a virtual 1-to-1 mapping with `mo` instead, so producers of the
     // input can be fused with loops derived from it.
-    sched->input_scheduler_bounds.resize(1);
-    sched->input_scheduler_bounds[0].resize(
+    sched.input_scheduler_bounds.resize(1);
+    sched.input_scheduler_bounds[0].resize(
         std::min<int>(m_dim + 1, input.buffer->rank()));
     if (m_dim < input.buffer->rank()) {
-      sched->input_scheduler_bounds[0][m_dim] = slinky::point(mo);
+      sched.input_scheduler_bounds[0][m_dim] = slinky::point(mo);
     }
 
-    func.user_data() = sched.get();
-    runtime.scheduling_info_storage.push_back(std::move(sched));
-
-    runtime.funcs.push_back(std::move(func));
+    runtime.funcs.push_back({std::move(func), std::move(sched)});
     return ynn_status_success;
   };
 }
@@ -1489,16 +1483,18 @@ ynn_status define_dot(ynn_subgraph& subgraph, size_t num_k_dims,
   if (subgraph.value(input_a_id).rank() == 0) {
     // We could support broadcasting `a` more generally. For now, broadcast a
     // scalar `a` to [1, k...], where k... are the k dimensions of `b`.
-    ynn_value& broadcast_a =
-        subgraph.new_internal_value(subgraph.value(input_a_id).type);
-    broadcast_a.extents.resize(num_k_dims + 1);
+    std::vector<slinky::expr> output_extents(num_k_dims + 1);
     for (size_t d = 0; d < num_k_dims; ++d) {
-      broadcast_a.extents[d] = subgraph.value(input_b_id).extent(d + 1);
+      output_extents[d] = subgraph.value(input_b_id).extent(d + 1);
     }
+    uint32_t broadcast_a_id = YNN_INVALID_VALUE_ID;
     ynn_node broadcast;
-    define_static_broadcast(subgraph, broadcast, input_a_id, broadcast_a.id);
-    subgraph.add_node(std::move(broadcast));
-    input_a_id = broadcast_a.id;
+    define_static_broadcast(subgraph, broadcast, std::move(output_extents),
+                            input_a_id, &broadcast_a_id);
+    if (broadcast.is_valid()) {
+      subgraph.add_node(std::move(broadcast));
+    }
+    input_a_id = broadcast_a_id;
   }
   const bool b_transposed =
       always_alias_transpose(subgraph, input_b_id, 0, 1) == ynn_status_success;
@@ -1921,9 +1917,9 @@ ynn_status define_dot(ynn_subgraph& subgraph, size_t num_k_dims,
     for (size_t dim_idx = 0; dim_idx < std::min<size_t>(output_dims.size(), 2);
          ++dim_idx) {
       slinky::var sym = output_dims[dim_idx];
-      for (size_t i = 0; i < sched->loop_splits.size(); ++i) {
-        if (sched->loop_splits[i].var == sym) {
-          sched->loop_splits[i].step_is_required = true;
+      for (size_t i = 0; i < sched.loop_splits.size(); ++i) {
+        if (sched.loop_splits[i].var == sym) {
+          sched.loop_splits[i].step_is_required = true;
           break;
         }
       }
@@ -1933,23 +1929,20 @@ ynn_status define_dot(ynn_subgraph& subgraph, size_t num_k_dims,
     // indices (j / block_n), which breaks the scheduler's source region
     // inference. Declare a virtual 1-to-1 mapping with `j` instead, so the
     // pack (and anything feeding it) can be fused with loops derived from j.
-    sched->input_scheduler_bounds.resize(2);
+    sched.input_scheduler_bounds.resize(2);
     if (pack_b) {
-      sched->input_scheduler_bounds[1].resize(4);
-      sched->input_scheduler_bounds[1][3] = slinky::point(j);
+      sched.input_scheduler_bounds[1].resize(4);
+      sched.input_scheduler_bounds[1][3] = slinky::point(j);
     }
     if (transpose_a) {
-      sched->input_scheduler_bounds[0].resize(num_a_k_dims + 1);
+      sched.input_scheduler_bounds[0].resize(num_a_k_dims + 1);
       if (output_dims.size() >= 2) {
         slinky::var i = output_dims[1];
-        sched->input_scheduler_bounds[0][num_a_k_dims] = slinky::point(i);
+        sched.input_scheduler_bounds[0][num_a_k_dims] = slinky::point(i);
       }
     }
 
-    func.user_data() = sched.get();
-    runtime.scheduling_info_storage.push_back(std::move(sched));
-
-    runtime.funcs.push_back(std::move(func));
+    runtime.funcs.push_back({std::move(func), std::move(sched)});
     return ynn_status_success;
   };
 

@@ -6,6 +6,7 @@
 #ifndef XNNPACK_YNNPACK_SUBGRAPH_SUBGRAPH_H_
 #define XNNPACK_YNNPACK_SUBGRAPH_SUBGRAPH_H_
 
+#include <algorithm>
 #include <bitset>
 #include <cassert>
 #include <cstddef>
@@ -31,6 +32,7 @@
 #include "ynnpack/subgraph/iota.h"
 #include "ynnpack/subgraph/slinky.h"
 #include "slinky/base/arithmetic.h"
+#include "slinky/builder/substitute.h"
 #include "slinky/runtime/buffer.h"
 #include "slinky/runtime/evaluate.h"
 #include "slinky/runtime/expr.h"
@@ -501,12 +503,15 @@ struct ynn_node {
   struct dot {
     size_t num_k_dims;
     bool symmetric_b = false;
+    bool pack_b = false;
+    bool transpose_a = false;
     friend bool operator==(const dot& a, const dot& b) {
-      return a.num_k_dims == b.num_k_dims && a.symmetric_b == b.symmetric_b;
+      return a.num_k_dims == b.num_k_dims && a.symmetric_b == b.symmetric_b &&
+             a.pack_b == b.pack_b && a.transpose_a == b.transpose_a;
     }
     friend bool operator<(const dot& a, const dot& b) {
-      return std::tie(a.num_k_dims, a.symmetric_b) <
-             std::tie(b.num_k_dims, b.symmetric_b);
+      return std::tie(a.num_k_dims, a.symmetric_b, a.pack_b, a.transpose_a) <
+             std::tie(b.num_k_dims, b.symmetric_b, b.pack_b, b.transpose_a);
     }
   };
   struct iota {
@@ -543,18 +548,20 @@ struct ynn_node {
     }
   };
   struct get_tensor_shape {
-    std::vector<int32_t> axes;
-    bool reshape_1d;
-    bool unique_dims;
+    std::vector<slinky::expr> extents;
     friend bool operator==(const get_tensor_shape& a,
                            const get_tensor_shape& b) {
-      return a.axes == b.axes && a.reshape_1d == b.reshape_1d &&
-             a.unique_dims == b.unique_dims;
+      return a.extents.size() == b.extents.size() &&
+             std::equal(a.extents.begin(), a.extents.end(), b.extents.begin(),
+                        [](const slinky::expr& x, const slinky::expr& y) {
+                          return slinky::match(x, y);
+                        });
     }
     friend bool operator<(const get_tensor_shape& a,
                           const get_tensor_shape& b) {
-      return std::tie(a.axes, a.reshape_1d, a.unique_dims) <
-             std::tie(b.axes, b.reshape_1d, b.unique_dims);
+      return std::lexicographical_compare(a.extents.begin(), a.extents.end(),
+                                          b.extents.begin(), b.extents.end(),
+                                          slinky::node_less{});
     }
   };
   struct reduce {

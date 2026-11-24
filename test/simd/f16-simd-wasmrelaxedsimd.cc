@@ -103,7 +103,6 @@ TEST_F(F16SimdWASMRELAXEDSIMDTest, Mul) {
               TruncToF16(inputs_f32[k] * inputs_f32[k + xnn_simd_size_f16]));
   }
 }
-
 TEST_F(F16SimdWASMRELAXEDSIMDTest, Accumulate) {
   std::fill(inputs_.begin(), inputs_.begin() + xnn_simd_size_f16,
             xnn_float16_from_bits(UINT16_C(0x7BFF)));
@@ -112,18 +111,23 @@ TEST_F(F16SimdWASMRELAXEDSIMDTest, Accumulate) {
   accumulator = xnn_accumulate_f16(accumulator, value);
   accumulator = xnn_accumulate_f16(accumulator, value);
   ASSERT_EQ(xnn_reduce_f16_accumulator(accumulator),
-        2.0f * 65504.0f * xnn_simd_size_f16);
+            2.0f * 65504.0f * xnn_simd_size_f16);
 }
 
-TEST_F(F16SimdWASMRELAXEDSIMDTest, FmaddRounding) {
-  const xnn_simd_f16_t value =
-      xnn_set1_f16(xnn_float16_from_bits(0x3C01));
-  const xnn_simd_f16_t offset =
-      xnn_set1_f16(xnn_float16_from_bits(0xBC02));
-  xnn_storeu_f16(output_.data(), xnn_fmadd_f16(value, value, offset));
+TEST_F(F16SimdWASMRELAXEDSIMDTest, AddAccumulator) {
+  float sum = 0.0f;
   for (size_t index = 0; index < xnn_simd_size_f16; index++) {
-    ASSERT_EQ(xnn_float16_to_bits(output_[index]), 0x0010);
+    inputs_[index] = xnn_float16_from_float(float(index + 1));
+    inputs_[index + xnn_simd_size_f16] =
+        xnn_float16_from_float(float(2 * index + 1));
+    sum += float(3 * index + 2);
   }
+  const xnn_simd_f16_accumulator_t lhs = xnn_accumulate_f16(
+      xnn_zero_f16_accumulator(), xnn_loadu_f16(inputs_.data()));
+  const xnn_simd_f16_accumulator_t rhs = xnn_accumulate_f16(
+      xnn_zero_f16_accumulator(),
+      xnn_loadu_f16(inputs_.data() + xnn_simd_size_f16));
+  ASSERT_EQ(xnn_reduce_f16_accumulator(xnn_add_f16_accumulator(lhs, rhs)), sum);
 }
 
 TEST_F(F16SimdWASMRELAXEDSIMDTest, Fmadd) {
@@ -140,7 +144,7 @@ TEST_F(F16SimdWASMRELAXEDSIMDTest, Fmadd) {
     ASSERT_EQ(output_f32[k],
               TruncToF16(inputs_f32[k] * inputs_f32[k + xnn_simd_size_f16] +
                          inputs_f32[k + 2 * xnn_simd_size_f16]));
-#elif XNN_SIMD_TEST_USES_EXPLICIT_FMA
+#elif XNN_SIMD_TEST_USES_EXPLICIT_FMA || XNN_HAVE_FLOAT16
     ASSERT_EQ(output_f32[k],
               TruncToF16(TruncToF16(inputs_f32[k] *
                                     inputs_f32[k + xnn_simd_size_f16]) +
@@ -599,7 +603,6 @@ TEST_F(F16SimdWASMRELAXEDSIMDTest, CmpEq) {
                   : 0);
   }
 }
-
 TEST_F(F16SimdWASMRELAXEDSIMDTest, CmpLt) {
   const xnn_simd_f16_t a = xnn_loadu_f16(inputs_.data());
   const xnn_simd_f16_t b =

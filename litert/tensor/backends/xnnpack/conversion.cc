@@ -22,6 +22,7 @@ limitations under the License.
 #include <vector>
 
 #include "include/xnnpack.h"
+#include "absl/algorithm/container.h"
 #include "absl/base/call_once.h"
 #include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
@@ -176,13 +177,11 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
     };
     if (info.type == Type::kI2) {
       LRT_TENSOR_ASSIGN_OR_RETURN(const float* scales, channel_scales());
+      const size_t channels = dims[pcq.quantized_dimension];
       const float* channelwise_zp_ptr = nullptr;
-      if (pcq.HasNonZeroZeroPoints()) {
-        const size_t channels = dims[pcq.quantized_dimension];
-        std::vector<float> channelwise_zps(channels);
-        for (size_t c = 0; c < channels; ++c) {
-          channelwise_zps[c] = pcq.ZeroPointAt(c);
-        }
+      if (!pcq.zero_points.IsSymmetric()) {
+        LRT_TENSOR_ASSIGN_OR_RETURN(std::vector<float> channelwise_zps,
+                                    pcq.zero_points.CopyAs<float>(channels));
         graph_->dequantized_buffers().push_back(std::move(channelwise_zps));
         channelwise_zp_ptr = graph_->dequantized_buffers().back().data();
       }
@@ -193,16 +192,19 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
               data_ptr, external_id, value.flags, &value.id,
               channelwise_zp_ptr))
           << "Could not define a new channelwise quantized int2 tensor value.";
-    } else if (pcq.scales.size() == 1 && info.type != Type::kI4 &&
-               !pcq.HasNonZeroFloatZeroPoints()) {
+    } else if (const absl::StatusOr<int32_t> scalar_zp =
+                   pcq.zero_points.Scalar<int32_t>();
+               pcq.scales.size() == 1 && info.type != Type::kI4 &&
+               scalar_zp.ok()) {
+      // Single integer zero point (or symmetric). Non-integer float zero points
+      // and per-channel zero points are dequantized below.
       LRT_TENSOR_RETURN_IF_ERROR(xnn_define_quantized_tensor_value(
-          sg, GetXnnpackType(value),
-          pcq.zero_points.empty() ? 0 : pcq.zero_points[0], pcq.scales[0],
-          dims.size(), dims.empty() ? nullptr : dims.data(), data_ptr,
-          external_id, value.flags, &value.id))
+          sg, GetXnnpackType(value), *scalar_zp, pcq.scales[0], dims.size(),
+          dims.empty() ? nullptr : dims.data(), data_ptr, external_id,
+          value.flags, &value.id))
           << "Could not define a new quantized tensor value.";
     } else {
-      if (pcq.HasNonZeroZeroPoints()) {
+      if (!pcq.zero_points.IsSymmetric()) {
         // XNNPACK's channelwise quantized values have no zero points, so only
         // constant weights can be run, by dequantizing them here.
         if (!info.buffer || is_external) {
@@ -236,11 +238,6 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
   } else if (auto maybe_bwq = info.quantization->As<BlockwiseQuantization>();
              maybe_bwq.ok()) {
     const auto& bwq = maybe_bwq.value();
-    if (bwq.HasNonZeroFloatZeroPoints()) {
-      return absl::UnimplementedError(absl::StrCat(
-          info.name,
-          ": XNNPACK does not support floating-point blockwise zero points."));
-    }
     if (dims.size() < 2) {
       return absl::InvalidArgumentError(absl::StrCat(
           info.name,
@@ -256,18 +253,18 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
           info.name, ": blockwise scale count (", bwq.scales.size(),
           ") is smaller than block_count (", expected_block_count, ")"));
     }
-    // XNNPACK's blockwise quantized values have a single zero point.
-    for (const int64_t zero_point : bwq.zero_points) {
-      if (zero_point != bwq.zero_points[0]) {
-        return absl::UnimplementedError(absl::StrCat(
-            info.name,
-            ": XNNPACK doesn't support blockwise quantization with different "
-            "zero points"));
-      }
+    LRT_TENSOR_RETURN_IF_ERROR(
+        bwq.zero_points.Validate<int32_t>(bwq.scales.size()));
+    if (!bwq.zero_points.IsUniform()) {
+      return absl::UnimplementedError(absl::StrCat(
+          info.name,
+          ": XNNPACK doesn't support blockwise quantization with different "
+          "zero points"));
     }
+    LRT_TENSOR_ASSIGN_OR_RETURN(const int32_t zero_point,
+                                bwq.zero_points.Scalar<int32_t>());
     graph_->fp16_buffers().emplace_back(bwq.scales.begin(), bwq.scales.end());
     const void* scale_ptr = graph_->fp16_buffers().back().data();
-    int32_t zero_point = bwq.zero_points.empty() ? 0 : bwq.zero_points[0];
     LRT_TENSOR_RETURN_IF_ERROR(xnn_define_blockwise_quantized_tensor_value_v2(
         sg, GetXnnpackType(value), zero_point, scale_ptr, dims.size(),
         bwq.quantized_dimension, bwq.block_size,
@@ -278,6 +275,60 @@ absl::Status XnnpackBuildContext::DefineTensorValue(const graph::Tensor& tensor,
     return absl::UnimplementedError("Unsupported quantization type.");
   }
   return absl::OkStatus();
+}
+
+absl::StatusOr<uint32_t>
+XnnpackBuildContext::DefinePerTensorQuantizedWeightsAsChannelwise(
+    const graph::Tensor& weights) {
+  LRT_TENSOR_ASSIGN_OR_RETURN(const graph::TensorInformation& info,
+                              graph::GetInfo(weights));
+  NnpackValue value;
+  value.info = info;
+  if (value.info.quantization == nullptr) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(info.name, ": missing quantization parameters"));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      const PerChannelAffineQuantization& pcq,
+      value.info.quantization->As<const PerChannelAffineQuantization>());
+  if (pcq.scales.size() != 1 || value.info.shape.empty()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        info.name, ": expected per-tensor quantized weights with a rank > 0"));
+  }
+  if (value.info.type != Type::kI8) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(info.name, ": expected int8 weights"));
+  }
+  LRT_TENSOR_RETURN_IF_ERROR(
+      pcq.zero_points.Validate<int32_t>(pcq.scales.size()));
+  LRT_TENSOR_ASSIGN_OR_RETURN(const int32_t zero_point,
+                              pcq.zero_points.Scalar<int32_t>());
+  if (value.info.buffer == nullptr) {
+    return absl::UnimplementedError(absl::StrCat(
+        info.name,
+        ": XNNPACK only supports per-tensor quantized constant weights"));
+  }
+
+  if (absl::c_any_of(value.info.shape, [](int32_t v) { return v < 0; })) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        info.name,
+        ": negative dimensions are not supported in constant weights."));
+  }
+  std::vector<size_t> dims(value.info.shape.begin(), value.info.shape.end());
+  value.data = value.info.buffer->Lock();
+  graph_->keep_alive_buffers().push_back(value.info.buffer);
+  graph_->dequantized_buffers().emplace_back(dims[0], pcq.scales[0]);
+  const float* scales = graph_->dequantized_buffers().back().data();
+  LRT_TENSOR_RETURN_IF_ERROR(xnn_define_channelwise_quantized_tensor_value_v3(
+      subgraph(), xnn_datatype_qcint8, zero_point, scales, dims.size(),
+      /*channel_dim=*/0, dims.data(), value.data.data(), XNN_INVALID_VALUE_ID,
+      /*flags=*/0, &value.id, /*channelwise_zero_point=*/nullptr))
+      << "Could not define per-tensor quantized weights as channelwise "
+         "quantized weights.";
+  // The value isn't in the tensor index: the other consumers of `weights` get
+  // the per-tensor quantized value.
+  graph_->mutable_values().push_back(std::move(value));
+  return graph_->mutable_values().back().id;
 }
 
 absl::Status XnnpackBuildContext::DefineConstantTensor(

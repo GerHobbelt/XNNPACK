@@ -46,6 +46,17 @@ cc_library(
 )
 
 cc_test(
+    name = "slinky",
+    srcs = ["slinky.cc"],
+    linkopts = ynn_binary_linkopts(),
+    malloc = ynn_binary_malloc(),
+    deps = [
+        "//ynnpack/subgraph",
+        "@slinky//slinky/runtime",
+    ] + ynn_test_deps(),
+)
+
+cc_test(
     name = "slinky_thread_pool",
     srcs = ["slinky_thread_pool.cc"],
     linkopts = ynn_binary_linkopts(),
@@ -137,6 +148,16 @@ cc_test(
     linkopts = ynn_binary_linkopts(),
     malloc = ynn_binary_malloc(),
     shard_count = 36,
+    tags = ["nowasm"],  # b/525770952
+    deps = TEST_DEPS,
+)
+
+cc_test(
+    name = "ragged_dot",
+    srcs = ["ragged_dot.cc"],
+    linkopts = ynn_binary_linkopts(),
+    malloc = ynn_binary_malloc(),
+    shard_count = 18,
     tags = ["nowasm"],  # b/525770952
     deps = TEST_DEPS,
 )

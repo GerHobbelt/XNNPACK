@@ -15,11 +15,14 @@ limitations under the License.
 
 #include "litert/tensor/runners/xnnpack/runner.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +32,9 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -40,10 +46,42 @@ limitations under the License.
 #include "litert/tensor/utils/macros.h"
 
 namespace litert::tensor {
+
+namespace xnnpack_runner_internal {
+
+std::optional<ProfileStepRange> ParseProfileStepRange(absl::string_view spec) {
+  constexpr size_t kOpenEnded = std::numeric_limits<size_t>::max();
+  spec = absl::StripAsciiWhitespace(spec);
+  if (spec.empty()) return std::nullopt;
+  if (absl::EqualsIgnoreCase(spec, "all")) {
+    return ProfileStepRange{.first = 1, .last = kOpenEnded};
+  }
+  const size_t dash = spec.find('-');
+  const absl::string_view first_str = spec.substr(0, dash);
+  size_t first = 0;
+  if (!absl::SimpleAtoi(first_str, &first) || first == 0) return std::nullopt;
+  if (dash == absl::string_view::npos) {
+    return ProfileStepRange{.first = first, .last = first};
+  }
+  const absl::string_view last_str = spec.substr(dash + 1);
+  if (last_str.empty()) {
+    return ProfileStepRange{.first = first, .last = kOpenEnded};
+  }
+  size_t last = 0;
+  if (!absl::SimpleAtoi(last_str, &last) || last < first) return std::nullopt;
+  return ProfileStepRange{.first = first, .last = last};
+}
+
+}  // namespace xnnpack_runner_internal
+
 namespace {
 
-// `LRT_XNN_PROFILE=1` logs a per-operator time summary of each runtime's first
-// invocation. Read once.
+using ::litert::tensor::xnnpack_runner_internal::ParseProfileStepRange;
+using ::litert::tensor::xnnpack_runner_internal::ProfileStepRange;
+
+// `LRT_XNN_PROFILE=1` logs a per-operator time summary of the runtime
+// invocations selected by `LRT_XNN_PROFILE_STEP` (default: the first one only).
+// Both variables are read once.
 bool IsXnnProfilingEnabled() {
   static const bool enabled = [] {
     const char* env = std::getenv("LRT_XNN_PROFILE");
@@ -52,7 +90,23 @@ bool IsXnnProfilingEnabled() {
   return enabled;
 }
 
-void PrintXnnProfileSummary(xnn_runtime_t rt) {
+const ProfileStepRange& XnnProfileSteps() {
+  static const ProfileStepRange steps = [] {
+    const char* env = std::getenv("LRT_XNN_PROFILE_STEP");
+    if (env == nullptr || env[0] == '\0') return ProfileStepRange{};
+    const std::optional<ProfileStepRange> parsed = ParseProfileStepRange(env);
+    if (!parsed.has_value()) {
+      ABSL_LOG(WARNING) << "Ignoring malformed LRT_XNN_PROFILE_STEP='" << env
+                        << "' (expected N, N-M, N-, or all); profiling "
+                           "invocation 1 only.";
+      return ProfileStepRange{};
+    }
+    return *parsed;
+  }();
+  return steps;
+}
+
+void PrintXnnProfileSummary(xnn_runtime_t rt, size_t invocation) {
   size_t num_ops = 0;
   size_t required = 0;
   if (xnn_get_runtime_profiling_info(rt, xnn_profile_info_num_operators,
@@ -98,9 +152,9 @@ void PrintXnnProfileSummary(xnn_runtime_t rt) {
   absl::c_sort(sorted, [](const auto& a, const auto& b) {
     return a.second.total_us > b.second.total_us;
   });
-  std::string summary =
-      absl::StrFormat("XNNPACK profile (%zu ops, total %.3f ms):", num_ops,
-                      total_us / 1000.0);
+  std::string summary = absl::StrFormat(
+      "XNNPACK profile (invocation %zu, %zu ops, total %.3f ms):", invocation,
+      num_ops, total_us / 1000.0);
   for (const auto& [name, stats] : sorted) {
     absl::StrAppendFormat(
         &summary,
@@ -128,6 +182,8 @@ absl::Status XnnpackRunner::CreateRuntime() {
                             &raw_runtime),
       "xnn_create_runtime_v4"));
   runtime_.reset(raw_runtime);
+  setup_dirty_ = true;
+  last_externals_.clear();
   // `xnn_create_runtime_v4` copies `subgraph->values` into `runtime->values`,
   // and blockwise FP16/BF16 scale buffers are only consumed when packing
   // weights during `xnn_create_runtime_v4`; release them now so multi-signature
@@ -153,6 +209,7 @@ absl::Status XnnpackRunner::SetExternalValueShape(
 }
 
 absl::Status XnnpackRunner::ReshapeRuntime() {
+  setup_dirty_ = true;
   return XnnStatusToAbsl(xnn_reshape_runtime(runtime_.get()),
                          "xnn_reshape_runtime");
 }
@@ -174,8 +231,8 @@ absl::Status XnnpackRunner::SetupExternalValues(
     const absl::flat_hash_map<uint32_t, std::shared_ptr<Buffer>>&
         external_buffers,
     std::vector<LockedBufferSpan<const std::byte>>& locks) {
-  std::vector<xnn_external_value> externals;
-  externals.reserve(values.size());
+  scratch_externals_.clear();
+  scratch_externals_.reserve(values.size());
   locks.reserve(values.size());
   for (NnpackValue& value : values) {
     if (value.flags == 0) {
@@ -191,21 +248,43 @@ absl::Status XnnpackRunner::SetupExternalValues(
       return absl::FailedPreconditionError(
           absl::StrFormat("External value %u could not be locked", value.id));
     }
-    externals.push_back(
+    scratch_externals_.push_back(
         {.id = value.id, .data = const_cast<std::byte*>(lock.data())});
     locks.push_back(std::move(lock));
   }
-  return XnnStatusToAbsl(
-      xnn_setup_runtime_v2(runtime_.get(), externals.size(), externals.data()),
-      "xnn_setup_runtime_v2");
+  const bool same_externals =
+      !setup_dirty_ && scratch_externals_.size() == last_externals_.size() &&
+      std::equal(scratch_externals_.begin(), scratch_externals_.end(),
+                 last_externals_.begin(),
+                 [](const xnn_external_value& a, const xnn_external_value& b) {
+                   return a.id == b.id && a.data == b.data;
+                 });
+  if (same_externals) {
+    return absl::OkStatus();
+  }
+  // Mark dirty before setup: if `xnn_setup_runtime_v2` fails after partially
+  // updating the runtime's external pointers, the next `Run()` must not skip
+  // setup by matching the stale `last_externals_`.
+  setup_dirty_ = true;
+  LRT_TENSOR_RETURN_IF_ERROR(XnnStatusToAbsl(
+      xnn_setup_runtime_v2(runtime_.get(), scratch_externals_.size(),
+                           scratch_externals_.data()),
+      "xnn_setup_runtime_v2"));
+  last_externals_ = scratch_externals_;
+  setup_dirty_ = false;
+  ++setup_count_;
+  return absl::OkStatus();
 }
 
 absl::Status XnnpackRunner::InvokeRuntime() {
   LRT_TENSOR_RETURN_IF_ERROR(XnnStatusToAbsl(
       xnn_invoke_runtime(runtime_.get()), "xnn_invoke_runtime"));
-  if (IsXnnProfilingEnabled() && !profile_logged_) {
-    profile_logged_ = true;
-    PrintXnnProfileSummary(runtime_.get());
+  ++num_invocations_;
+  if (IsXnnProfilingEnabled()) {
+    const ProfileStepRange& steps = XnnProfileSteps();
+    if (num_invocations_ >= steps.first && num_invocations_ <= steps.last) {
+      PrintXnnProfileSummary(runtime_.get(), num_invocations_);
+    }
   }
   return absl::OkStatus();
 }
